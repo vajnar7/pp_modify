@@ -8,6 +8,7 @@ from requests.adapters import HTTPAdapter
 from urllib3 import PoolManager
 from enum import Enum
 from requests import Session
+from requests.exceptions import RequestException
 
 import sys
 from PySide6.QtWidgets import (
@@ -208,6 +209,48 @@ class OfftakePointCdk(Enum):
                 return cdk
         return cls.CDK_1
 
+
+def make_add_payload(payload):
+    enum_fields = {
+        'Status': OfftakePointStatus,
+        'LoadType': OfftakePointLoadType,
+        'OfftakeKind': OfftakeKind,
+        'CurrentOfftakePointStatus': CurrentOfftakePointStatus,
+        'Cdk': OfftakePointCdk,
+    }
+    result = {}
+    for key, value in payload.items():
+        if key == 'Name':
+            continue
+        if key in enum_fields:
+            value = enum_fields[key].from_value(value).label
+        elif key == 'ConsumptionGroups':
+            groups = []
+            group_fields = {'groupPart', 'subGroup1', 'subGroup2', 'subGroup3',
+                            'subGroup4', 'subGroup5', 'subGroup6', 'consumptionGroup'}
+            group_types = ['None', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N']
+            for group in value:
+                if not isinstance(group, dict):
+                    raise ValueError('Each consumption group must be a JSON object.')
+                converted = {}
+                for group_key, group_value in group.items():
+                    if not isinstance(group_key, str) or not group_key:
+                        raise ValueError('Consumption group field names must be nonempty strings.')
+                    field = group_key[0].lower() + group_key[1:]
+                    if field not in group_fields:
+                        raise ValueError(f'Unknown consumption group field: {group_key}')
+                    if field == 'consumptionGroup':
+                        if isinstance(group_value, int) and not isinstance(group_value, bool) and 0 <= group_value < len(group_types):
+                            group_value = group_types[group_value]
+                        elif group_value not in group_types:
+                            raise ValueError('ConsumptionGroup must be a valid group code or name.')
+                    converted[field] = group_value
+                groups.append(converted)
+            value = groups
+        result[key[0].lower() + key[1:]] = value
+    return result
+
+
 class MainWindow(QMainWindow):
     EDITABLE_PARAMETERS = (
         'Name',
@@ -283,6 +326,9 @@ class MainWindow(QMainWindow):
         self.reload_button.clicked.connect(self.reload_offtake_points_api)
         self.reload_button_db = QPushButton('Reload from DB')
         self.reload_button_db.clicked.connect(self.reload_offtake_points)
+        self.new_button = QPushButton('New offtake point')
+        self.new_button.clicked.connect(self.new_offtake_point)
+        list_layout.addWidget(self.new_button)
         list_layout.addWidget(self.reload_button)
         list_layout.addWidget(self.reload_button_db)
         list_layout.addWidget(self.point_list)
@@ -312,6 +358,10 @@ class MainWindow(QMainWindow):
         self.submit_button = QPushButton('Submit')
         self.submit_button.clicked.connect(self.submit_selected_point)
         button_layout.addWidget(self.submit_button)
+        self.add_button = QPushButton('Add')
+        self.add_button.clicked.connect(self.add_offtake_point)
+        self.add_button.hide()
+        button_layout.addWidget(self.add_button)
         details_layout.addLayout(button_layout)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -369,6 +419,9 @@ class MainWindow(QMainWindow):
 
     def show_point(self, current, previous):
         del previous
+        self.ok_button.show()
+        self.submit_button.show()
+        self.add_button.hide()
         if current is None:
             self.selected_point_label.setText("No matching offtake points")
             while self.parameters_form.rowCount():
@@ -379,7 +432,9 @@ class MainWindow(QMainWindow):
         point = current.data(Qt.ItemDataRole.UserRole)
         code = point.get("OfftakePointCode") or point.get("Name") or "Unknown"
         self.selected_point_label.setText(f"Parameters: {code}")
+        self.show_point_form(point)
 
+    def show_point_form(self, point, new=False):
         while self.parameters_form.rowCount():
             self.parameters_form.removeRow(0)
         self.parameter_editors.clear()
@@ -387,7 +442,7 @@ class MainWindow(QMainWindow):
         for parameter in self.EDITABLE_PARAMETERS:
             value = point.get(parameter)
             if parameter == 'Name':
-                value = point.get('Name') or point.get('OfftakePointCode') or 'Unknown'
+                value = point.get('Name') or point.get('OfftakePointCode') or ('' if new else 'Unknown')
 
             if parameter in self.BOOLEAN_PARAMETERS:
                 editor = QCheckBox()
@@ -436,6 +491,63 @@ class MainWindow(QMainWindow):
 
             self.parameter_editors[parameter] = editor
             self.parameters_form.addRow(QLabel(parameter), editor)
+
+    def new_offtake_point(self):
+        self.point_list.setCurrentItem(None)
+        self.selected_point_label.setText('New offtake point')
+        self.show_point_form({'IsActive': True}, new=True)
+        self.ok_button.hide()
+        self.submit_button.hide()
+        self.add_button.show()
+
+    def add_offtake_point(self):
+        try:
+            payload = self.make_payload_from_editors()
+            if not payload['SupplierCode']:
+                raise ValueError('SupplierCode is required.')
+            api_payload = make_add_payload(payload)
+        except (ValueError, TypeError) as error:
+            QMessageBox.warning(self, 'Invalid parameters', str(error))
+            return
+
+        try:
+            with PPSession(f'{baseUrl}/v1/PpWs/AddOfftakePointsEis', cert_path) as session:
+                response = session.add_configuration(api_payload)
+            if not isinstance(response, dict) or not all(
+                lower in response or upper in response
+                for lower, upper in (('errors', 'Errors'), ('errorsEis', 'ErrorsEis'))
+            ):
+                raise ValueError('Unexpected API response.')
+        except (RequestException, ValueError) as error:
+            QMessageBox.critical(self, 'API addition failed', f'{error}\nCheck whether the point was added before retrying.')
+            return
+
+        errors = [response.get(key) for key in ('errors', 'Errors', 'errorsEis', 'ErrorsEis') if response.get(key)]
+        if errors:
+            QMessageBox.critical(self, 'API addition failed', json.dumps(errors, indent=2, ensure_ascii=False))
+            return
+
+        self.point_search.clear()
+        item = QListWidgetItem(payload['OfftakePointCode'])
+        item.setData(Qt.ItemDataRole.UserRole, payload)
+        self.offtake_points.append(payload)
+        self.point_list.addItem(item)
+        self.point_list.setCurrentItem(item)
+
+        db_session = None
+        try:
+            db_session = get_session(host=DB_HOST, user=DB_USER, password=DB_PASSWORD, database=DB_NAME)
+            db_session.add(OfftakePoint.from_payload_dict(payload))
+            db_session.commit()
+        except Exception as error:
+            if db_session is not None:
+                db_session.rollback()
+            QMessageBox.warning(self, 'Database save failed', f'Offtake point was added to the API but not saved to the database: {error}')
+            return
+        finally:
+            if db_session is not None:
+                db_session.close()
+        QMessageBox.information(self, 'Added', 'Offtake point added to the API and database.')
 
     def filter_offtake_points(self, search_text):
         search_text = search_text.strip().casefold()
@@ -511,6 +623,10 @@ class MainWindow(QMainWindow):
         res = session.update_configuration([payload])
         session.close()
         print("Response from API:", json.dumps(res, indent=2, ensure_ascii=False))
+        if res.get("Errors"):
+            QMessageBox.critical(self, 'API submission failed', json.dumps(res.get("Errors"), indent=2, ensure_ascii=False))
+        if res.get("ErrorsEis"):
+            QMessageBox.critical(self, 'API submission failed', json.dumps(res.get("ErrorsEis"), indent=2, ensure_ascii=False))
 
     def save_selected_point(self):
         current_item = self.point_list.currentItem()
@@ -640,10 +756,9 @@ class PPSession(Session):
         return response.json()
 
     def add_configuration(self, payload):
-        payload = {"OffTakePoints": [payload]}
+        payload = {"offtakePoints": [payload]}
         response = self.post(self.url, json=payload, headers=headers, cert=self.cert_path)
-        if response.status_code != 200:
-            raise Exception(f"Request failed with status code {response.status_code}: {response.text}")
+        response.raise_for_status()
         return response.json()
 
     def update_configuration(self, payload):
